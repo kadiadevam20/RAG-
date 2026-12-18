@@ -1,24 +1,22 @@
 """
 LLM handler.
 
-Generates answers using a hosted, free-tier instruction-tuned language
-model through the Hugging Face Inference Providers API. This keeps
-memory usage minimal on the local application, since no model weights
-are loaded or run in-process. An optional Hugging Face API token can
-be supplied via the HF_TOKEN environment variable to raise rate
-limits; the app also functions without one, subject to lower
-anonymous rate limits.
+Generates answers using a small, free, instruction-tuned language
+model that runs entirely on the local machine through the
+transformers library. No external API, account, or token is
+required. The model is downloaded once from Hugging Face on first
+use and cached locally for subsequent runs.
 """
 
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass
 from typing import List
 
-from huggingface_hub import InferenceClient
+import torch
+from transformers import AutoModelForCausalLM, AutoTokenizer
 
-DEFAULT_MODEL_NAME = "meta-llama/Llama-3.1-8B-Instruct"
+DEFAULT_MODEL_NAME = "Qwen/Qwen2.5-1.5B-Instruct"
 
 SYSTEM_INSTRUCTIONS = (
     "You are an enterprise document assistant. Answer the user's question "
@@ -41,16 +39,25 @@ class ContextChunk:
 
 
 class LLMGenerationError(Exception):
-    """Raised when the language model fails to generate a response."""
+    """Raised when the language model fails to load or generate a response."""
 
 
 class LLMHandler:
-    """Wraps the Hugging Face Inference Providers API for grounded answer generation."""
+    """Loads and runs a small instruction-tuned model locally for grounded answer generation."""
 
     def __init__(self, model_name: str = DEFAULT_MODEL_NAME) -> None:
         self.model_name = model_name
-        api_token = os.getenv("HF_TOKEN") or None
-        self.client = InferenceClient(model=model_name, token=api_token)
+        try:
+            self.tokenizer = AutoTokenizer.from_pretrained(model_name)
+            self.model = AutoModelForCausalLM.from_pretrained(
+                model_name,
+                torch_dtype=torch.float32,
+            )
+            self.model.eval()
+        except Exception as exc:
+            raise LLMGenerationError(
+                f"Unable to load the local language model: {model_name}."
+            ) from exc
 
     def generate_answer(self, question: str, context_chunks: List[ContextChunk]) -> str:
         if not context_chunks:
@@ -73,12 +80,23 @@ class LLMHandler:
         ]
 
         try:
-            response = self.client.chat_completion(
-                messages=messages,
-                max_tokens=512,
-                temperature=0.2,
+            prompt = self.tokenizer.apply_chat_template(
+                messages, tokenize=False, add_generation_prompt=True
             )
-            return response.choices[0].message.content.strip()
+            inputs = self.tokenizer(prompt, return_tensors="pt")
+
+            with torch.no_grad():
+                output_ids = self.model.generate(
+                    **inputs,
+                    max_new_tokens=400,
+                    temperature=0.2,
+                    do_sample=True,
+                    pad_token_id=self.tokenizer.eos_token_id,
+                )
+
+            generated_ids = output_ids[0][inputs["input_ids"].shape[1]:]
+            answer = self.tokenizer.decode(generated_ids, skip_special_tokens=True)
+            return answer.strip() or NO_CONTEXT_MESSAGE
         except Exception as exc:
             raise LLMGenerationError(
                 "An unexpected error occurred while generating a response. Please try again."
