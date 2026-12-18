@@ -10,6 +10,7 @@ files.
 from __future__ import annotations
 
 import shutil
+import traceback
 from pathlib import Path
 
 import streamlit as st
@@ -256,8 +257,9 @@ def handle_question(question: str) -> None:
             try:
                 llm_handler = get_llm_handler()
                 answer = llm_handler.generate_answer(question, context_chunks)
-            except LLMGenerationError as exc:
-                answer = str(exc)
+            except Exception as exc:
+                traceback.print_exc()
+                answer = f"Error while generating a response: {exc!r}"
 
         st.markdown(answer)
         if sources:
